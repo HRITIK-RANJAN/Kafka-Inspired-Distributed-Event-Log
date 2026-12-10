@@ -1,0 +1,9 @@
+acks,producers,idempotent,records_s_mean,records_s_std,runs
+all,1,true,688436.7,25835.3,3
+all,1,false,719172.8,17206.0,3
+all,4,true,810942.8,57055.3,3
+all,4,false,892983.9,56469.1,3
+1,1,true,738437.5,68871.8,3
+1,1,false,729691.2,35996.2,3
+1,4,true,828286.0,11365.9,3
+1,4,false,923529.5,3658.2,3

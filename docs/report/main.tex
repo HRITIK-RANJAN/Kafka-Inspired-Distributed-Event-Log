@@ -1,0 +1,106 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,graphicx,booktabs,array,hyperref,xcolor,enumitem}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}\setlength{\parindent}{0pt}
+\graphicspath{{../}{../../experiments/}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\title{Project 28 -- Kafka-Inspired Distributed Event Log\\\large Design, failure experiments and measurements}
+\author{Pure Go standard library}
+\date{}
+\begin{document}
+\maketitle
+
+\section{What was built}
+A partitioned, replicated, append-only event log. Three \code{broker} processes store partition
+replicas on disk; three \code{metad} processes form one Raft group, the \emph{ownership service},
+which decides who leads each partition (with a leader epoch and an in-sync replica set, ISR) and
+stores consumer-group generations, assignments and committed offsets. Producers route by key
+(FNV-1a); consumers read only below the \emph{high watermark} (HW), the lowest log end over the ISR.
+\begin{center}\includegraphics[width=0.92\textwidth]{architecture.png}\end{center}
+
+Beyond the brief: a segmented log with a sparse index, CRC frames and retention (only below the HW);
+follower truncation by leader epoch (KIP-101); idempotent producers (producer id and sequence,
+whole-batch replication); backpressure (bounded uncommitted tail, consumer \code{-max-unacked});
+range, round-robin and sticky assignors; software fault injection (isolate, delay, drop, lose-ack);
+JSON logs, \code{/metrics}, JSON configs, scripts.
+
+\section{Why two owners never serve one partition}
+\begin{enumerate}
+\item \textbf{Only Raft decides.} An election is a Raft entry conditional on the partition's current
+  epoch; only ISR members are eligible; with none alive the partition goes offline instead of losing data.
+\item \textbf{Leases.} A broker leads only within 0.8\,s of its last successful heartbeat \emph{send};
+  the service waits 1.2\,s after the last heartbeat it \emph{received}. The old leader has stopped before
+  the new one starts.
+\item \textbf{Epochs.} Fetches, \code{EpochEnd} and \code{AlterISR} carry the epoch and are rejected when stale.
+\end{enumerate}
+
+\section{Guarantees}
+\begin{itemize}
+\item A record is \emph{committed} when it is below the HW (stored on every ISR member, $\ge 2$).
+  Committed records survive any single broker failure.
+\item Producers: retries give at-least-once; the default idempotent producer makes resends
+  invisible (same sequence, acknowledged at the original offsets).
+\item Ordering holds within a partition, per key; there is none across partitions.
+\item Consumers: at-least-once. A member flushes its output, then commits with its generation;
+  a crash re-delivers, nothing is skipped (\code{skipped = 0} in every verifier run).
+\end{itemize}
+
+\section{Experiments}
+All processes run on one 10-core laptop; failures are real (\code{SIGKILL}, \code{SIGSTOP}) or injected
+(\code{klctl isolate}, \code{loseacks}). Every scenario ends with the verifier: no acknowledged record lost
+and at the right offset, per-key order, replica digests equal, committed prefix identical on the new leader.
+The demo suite (\code{results/REPORT.md}) passes 11 of 11 scenarios, 73 checks. Repeated measurements
+(\code{bin/bench}) give mean $\pm$ SD.
+
+\subsection{Failover}
+\begin{center}\includegraphics[width=0.75\textwidth]{failover.png}\end{center}
+\begin{center}\small\begin{tabular}{lrr}\toprule
+ & detected, new owner (ms) & longest produce pause (ms)\\\midrule
+Partition leader killed (6 runs) & $1212\pm25$ & $1312\pm2$\\
+Raft leader of the ownership service killed (6 runs) & $190\pm21$ & $5.5\pm2$\\\bottomrule
+\end{tabular}\end{center}
+Zero acknowledged records lost and zero stored twice in all runs. Partition failover is dominated by the
+1.2\,s broker timeout; it cannot be lowered below the lease plus an ownership-service election without
+making every metadata failover visible to producers.
+
+\subsection{Consumer-group rebalancing}
+\begin{center}\includegraphics[width=0.75\textwidth]{rebalance_time.png}\end{center}
+Joins and graceful leaves reassign in 25--39\,ms; a crash or freeze takes the session timeout (1.5\,s)
+at every group size (1.51--1.55\,s). Rebalancing is eager: records processed since the last commit are
+re-delivered (340 to 3\,800 depending on the change and group size), never skipped.
+
+\subsection{Backlog drain rate}
+\begin{center}\includegraphics[width=0.75\textwidth]{drain_rate.png}\end{center}
+One consumer handles about 3\,500 records/s, and a partition is read by one consumer, so a group of $m$
+members drains at $3500\cdot 6/\lceil 6/m\rceil$. Measured values are 93--99\,\% of the model except the
+three runs starting from four members (68--73\,\%), which I could not explain.
+\emph{Measurement bug found:} the first version used keys that hash unevenly (two partitions got 1.5$\times$
+the mean) so six consumers drained no faster than three (8\,975 records/s); with balanced keys the
+six-member group drains 19\,937 records/s.
+
+\subsection{Producer throughput}
+\begin{center}\includegraphics[width=0.85\textwidth]{throughput.png}\end{center}
+Idempotence costs 4--10\,\%. acks=1 is barely faster than acks=all because the producer client
+(one batch in flight per partition, JSON encoding) is the bottleneck on a single machine. With broker
+fsync: 57\,k records/s inline, 66\,k with group commit, 86\,k with batch 2000.
+
+\subsection{Improvements measured}
+\begin{center}\small\begin{tabular}{p{5.2cm}p{3.6cm}p{5cm}}\toprule
+Finding & Change & Effect\\\midrule
+Resent batches stored twice (20\,\% lost acks, 5\,s) & Idempotent producers & 69\,479 duplicates $\to$ 0\\
+Uncommitted tail unbounded behind a stalled follower & Backpressure & 2\,030\,272 $\to$ 3\,000 records\\
+Consumer window unbounded & \code{-max-unacked} & 2\,934 $\to$ 500\\
+Many partitions move per membership change & Sticky assignor & 22 (range), 32 (round-robin) $\to$ 16 moves\\
+One ever-growing file & Segments + retention & 26.7\,MB written, 3.2\,MB kept\\
+\code{-fsync} under the partition lock & Group commit & 57\,k $\to$ 66\,k records/s\\
+Skewed benchmark keys & Balanced keys & drain 8\,975 $\to$ 19\,937 records/s\\\bottomrule
+\end{tabular}\end{center}
+
+\section{Limitations}
+Eager rebalancing; static replica placement; no compaction, transactions or TLS; loopback numbers from one
+machine; consumer throughput is lower than before the storage rewrite (2.64\,M vs 3.2\,M records/s) and was
+not isolated; the Docker files were not run (Docker is not installed here).
+\end{document}

@@ -1,0 +1,858 @@
+{
+  "env": {
+    "broker fsync": "off (replication-based durability)",
+    "broker lease / timeout": "800ms / 1200ms",
+    "brokers": "3",
+    "consumer session": "1500ms",
+    "cpus": "10",
+    "go": "go1.27.2",
+    "min.insync": "2",
+    "os": "darwin/arm64",
+    "ownership service": "3-node Raft (fsync on)",
+    "producer": "idempotent (producer ids + sequence numbers)",
+    "replication": "3"
+  },
+  "scenarios": [
+    {
+      "name": "basic",
+      "title": "Keyed produce, replication, commit watermark, consumer group",
+      "pass": true,
+      "checks": [
+        {
+          "name": "topic created with 6 partitions × 3 replicas",
+          "pass": true,
+          "detail": "ok"
+        },
+        {
+          "name": "partition leaders spread over the brokers",
+          "pass": true,
+          "detail": "map[1:2 2:2 3:2]"
+        },
+        {
+          "name": "every record acknowledged (acks=all)",
+          "pass": true,
+          "detail": "50000 acks, 0 errors"
+        },
+        {
+          "name": "every acknowledged record is below the HW at its acknowledged offset",
+          "pass": true,
+          "detail": "missing=0 wrongOffset=0"
+        },
+        {
+          "name": "per-key order preserved within each partition",
+          "pass": true,
+          "detail": "violations=0"
+        },
+        {
+          "name": "no duplicates without failures",
+          "pass": true,
+          "detail": "duplicates=0"
+        },
+        {
+          "name": "all 3 replicas of every partition identical",
+          "pass": true,
+          "detail": "ok"
+        },
+        {
+          "name": "consumer received every record once, in offset order per partition",
+          "pass": true,
+          "detail": "50000 records"
+        },
+        {
+          "name": "committed offsets reached the end of every partition",
+          "pass": true,
+          "detail": "sum of committed offsets = 50000"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "produce (2 producers, acks=all, batches ≤500)",
+          "value": "50000 records in 0.09s = 548828/s; send → ack p50 10.7 ms, p99 21.1 ms"
+        },
+        {
+          "name": "consume (1 member, 6 partitions)",
+          "value": "1216360/s"
+        }
+      ],
+      "notes": [
+        "Records are routed by FNV hash of the key, so one key always lands in one partition; each producer keeps one batch in flight per partition, so a key's records keep their order. Consumers only ever see records below the high watermark (on every in-sync replica)."
+      ],
+      "seconds": 0.985741708
+    },
+    {
+      "name": "leader-failure",
+      "title": "Partition leader SIGKILLed under load, then restarted",
+      "pass": true,
+      "checks": [
+        {
+          "name": "ownership service elected a new in-sync leader with a higher epoch for every partition of the dead broker",
+          "pass": true,
+          "detail": "2 partitions moved in 1265 ms"
+        },
+        {
+          "name": "no acknowledged record lost",
+          "pass": true,
+          "detail": "1892125 acks; missing=0 wrongOffset=0"
+        },
+        {
+          "name": "records committed before the crash are byte-identical on the new leaders",
+          "pass": true,
+          "detail": "2/2 partitions' pre-crash committed prefixes verified"
+        },
+        {
+          "name": "per-key order preserved",
+          "pass": true,
+          "detail": "violations=0"
+        },
+        {
+          "name": "no duplicates: batches resent after the crash were recognised by producer id and sequence",
+          "pass": true,
+          "detail": "0 duplicates, 54 batches resent, 2 resends recognised by the leader"
+        },
+        {
+          "name": "producers saw no errors (retries absorbed the failover)",
+          "pass": true,
+          "detail": "0 errors"
+        },
+        {
+          "name": "restarted broker caught up; all replicas identical",
+          "pass": true,
+          "detail": "ok"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "failure detected and leaders re-elected",
+          "value": "1265 ms after the kill (lease 800 ms, timeout 1200 ms)"
+        },
+        {
+          "name": "longest produce pause on an affected partition",
+          "value": "1317 ms"
+        },
+        {
+          "name": "longest pause where the dead broker was only a follower",
+          "value": "698 ms (HW waits until the ISR shrinks: lag.max 500 ms + one Raft commit)"
+        },
+        {
+          "name": "retried batches / stored twice",
+          "value": "54 resent after the crash / 0 stored twice (idempotent producers)"
+        },
+        {
+          "name": "acknowledged records",
+          "value": "1892125; send → ack p50 3.2 ms, p99 20.8 ms, max 1326 ms"
+        },
+        {
+          "name": "restarted broker back in sync",
+          "value": "2643 ms after restart"
+        }
+      ],
+      "notes": [
+        "Committed = below the HW = stored on every in-sync replica. Elections choose only ISR members, so the new leader has every committed record. A batch whose acknowledgement was lost in the crash is resent; every record carries its producer id and sequence and replicas copy whole batches, so the new leader recognises the resend and acknowledges it at the original offsets. See the `idempotence` scenario for the same crash without producer ids."
+      ],
+      "seconds": 10.62580575
+    },
+    {
+      "name": "zombie",
+      "title": "Frozen leader resumes after being replaced (no two active owners)",
+      "pass": true,
+      "checks": [
+        {
+          "name": "replaced while frozen (new leader, higher epoch)",
+          "pass": true,
+          "detail": "broker 1 epoch 1 → broker 2 epoch 2"
+        },
+        {
+          "name": "resumed zombie refused a write right away",
+          "pass": true,
+          "detail": "got \"LeaseExpired\""
+        },
+        {
+          "name": "never two serving leaders for one partition",
+          "pass": true,
+          "detail": "max simultaneous serving leaders = 1 over 140 samples"
+        },
+        {
+          "name": "no acknowledged record lost; per-key order kept",
+          "pass": true,
+          "detail": "576281 acks; missing=0 order=0 errors=0"
+        },
+        {
+          "name": "zombie rejoined as follower and replicas converged",
+          "pass": true,
+          "detail": "ok"
+        },
+        {
+          "name": "no duplicates despite the retries around the freeze",
+          "pass": true,
+          "detail": "0 duplicates"
+        }
+      ],
+      "metrics": null,
+      "notes": [
+        "Two independent fences: the broker serves only while its lease (800 ms from the last successful heartbeat *sent*) is valid, and the ownership service waits 1200 ms after the last heartbeat it *received* before electing a replacement. Even if a lease were wrong, followers and AlterISR reject the old epoch, so the zombie could not advance its HW."
+      ],
+      "seconds": 7.08797275
+    },
+    {
+      "name": "idempotence",
+      "title": "Idempotent producer: resent batches are stored once, even across a leader crash",
+      "pass": true,
+      "checks": [
+        {
+          "name": "a batch sent twice is acknowledged twice but stored once, at the same offsets",
+          "pass": true,
+          "detail": "first base 0, resend base 0 (duplicate=true)"
+        },
+        {
+          "name": "a sequence gap is refused",
+          "pass": true,
+          "detail": "got \"OutOfOrderSequence\""
+        },
+        {
+          "name": "after the leader crashed, the new leader still recognises the resend (state is rebuilt from the replicated log)",
+          "pass": true,
+          "detail": "base 0 duplicate=true err=\u003cnil\u003e"
+        },
+        {
+          "name": "without producer ids the same resends are stored twice (at-least-once), still nothing lost",
+          "pass": true,
+          "detail": "1224251 acks, 69479 duplicates, 0 lost"
+        },
+        {
+          "name": "idempotent producers: every lost acknowledgement was followed by a recognised resend; no duplicates, nothing lost, order kept",
+          "pass": true,
+          "detail": "1171094 acks, 0 duplicates, 0 lost, 1705 resends recognised"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "duplicate batches suppressed by the brokers (all runs)",
+          "value": "2149"
+        }
+      ],
+      "tables": [
+        {
+          "title": "20 % of produce acknowledgements lost for 5 s under 3 producers running flat out",
+          "header": [
+            "producers",
+            "acknowledged",
+            "stored twice",
+            "lost",
+            "batches resent",
+            "resends recognised"
+          ],
+          "rows": [
+            [
+              "without producer ids (at-least-once)",
+              "1224251",
+              "69479",
+              "0",
+              "2121",
+              "0"
+            ],
+            [
+              "with producer ids (idempotent)",
+              "1171094",
+              "0",
+              "0",
+              "2145",
+              "1705"
+            ]
+          ]
+        }
+      ],
+      "notes": [
+        "Idempotence needs two things. Every record carries its producer id and sequence, so a leader can tell a resend from a new batch; and replicas copy only whole batches, so a replica that becomes leader holds either all of a batch or none of it. Losing an acknowledgement (here injected with `klctl loseacks`) is how a crash, a timeout or a dropped connection makes a producer resend a batch that is already stored. The leader-failure scenario shows the same thing during a real SIGKILL of a leader."
+      ],
+      "seconds": 24.302227666
+    },
+    {
+      "name": "consumer-groups",
+      "title": "Consumer group: rebalancing, crash and restart, at-least-once",
+      "pass": true,
+      "checks": [
+        {
+          "name": "3 members, 2 partitions each",
+          "pass": true,
+          "detail": "assignment map[c1:[0 1] c2:[2 3] c3:[4 5]]"
+        },
+        {
+          "name": "killed member removed after session timeout; partitions reassigned to the 2 survivors",
+          "pass": true,
+          "detail": "generation 3 → 4, assignment map[c1:[0 1 2] c3:[3 4 5]]"
+        },
+        {
+          "name": "c2's partitions make progress again under new owners",
+          "pass": true,
+          "detail": "partitions [2 3]"
+        },
+        {
+          "name": "joining member gets a balanced share",
+          "pass": true,
+          "detail": "assignment map[c1:[0 1] c3:[2 3] c4:[4 5]]"
+        },
+        {
+          "name": "c5 crashed abruptly after processing 3000 records (work since its last commit is re-delivered)",
+          "pass": true
+        },
+        {
+          "name": "group committed up to the end of every partition",
+          "pass": true,
+          "detail": "HW map[0:11578 1:6174 2:6174 3:5404 4:5403 5:11578]"
+        },
+        {
+          "name": "at-least-once: every record in the log was processed by some member",
+          "pass": true,
+          "detail": "46311 records, 0 never processed, 0 producer errors"
+        },
+        {
+          "name": "committed offsets never ahead of the log",
+          "pass": true,
+          "detail": "offsets map[0:11578 1:6174 2:6174 3:5404 4:5403 5:11578]"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "records",
+          "value": "46311 acknowledged, 46311 in the log, 47657 processed in total"
+        },
+        {
+          "name": "re-deliveries (duplicates)",
+          "value": "1346 (2.9 %): records processed but not committed before a crash or a revocation"
+        },
+        {
+          "name": "kill → member removed and partitions reassigned",
+          "value": "1431 ms (session timeout 1500 ms)"
+        },
+        {
+          "name": "kill → its partitions consuming again",
+          "value": "1713 ms"
+        },
+        {
+          "name": "join → balanced assignment",
+          "value": "30 ms"
+        }
+      ],
+      "notes": [
+        "Each membership change starts a new generation (a Raft entry); commits from an older generation, or for partitions a member no longer owns, are rejected. A member commits only after flushing its output, so re-delivery is possible (records processed after the last commit) but skipping is not. c5 is the textbook case: 3000 records processed and recorded, none committed, so its successors process them again."
+      ],
+      "seconds": 8.339030375
+    },
+    {
+      "name": "assignors",
+      "title": "Partition assignment strategies: range, round-robin, sticky",
+      "pass": true,
+      "checks": [
+        {
+          "name": "range: every partition owned exactly once and sizes differ by at most 1 at every step",
+          "pass": true,
+          "detail": "12 partitions assigned"
+        },
+        {
+          "name": "roundrobin: every partition owned exactly once and sizes differ by at most 1 at every step",
+          "pass": true,
+          "detail": "12 partitions assigned"
+        },
+        {
+          "name": "sticky: every partition owned exactly once and sizes differ by at most 1 at every step",
+          "pass": true,
+          "detail": "12 partitions assigned"
+        },
+        {
+          "name": "sticky moves strictly fewer partitions than range and round-robin",
+          "pass": true,
+          "detail": "range 22, round-robin 32, sticky 16"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "partitions moved over the whole sequence",
+          "value": "range 22, round-robin 32, sticky 16"
+        }
+      ],
+      "tables": [
+        {
+          "title": "Partitions that change owner (12 partitions)",
+          "header": [
+            "strategy",
+            "1→2 members",
+            "2→3",
+            "3→4",
+            "4→3 (one leaves)",
+            "total moved",
+            "balanced at every step"
+          ],
+          "rows": [
+            [
+              "range",
+              "6",
+              "6",
+              "6",
+              "4",
+              "22",
+              "true"
+            ],
+            [
+              "roundrobin",
+              "6",
+              "8",
+              "9",
+              "9",
+              "32",
+              "true"
+            ],
+            [
+              "sticky",
+              "6",
+              "4",
+              "3",
+              "3",
+              "16",
+              "true"
+            ]
+          ]
+        }
+      ],
+      "notes": [
+        "Every membership change starts a new generation, so every commit from the previous generation is refused; but a consumer that keeps a partition across the change keeps its position and continues there. Fewer moved partitions means fewer consumers that have to start over from a committed offset (and re-process what they had read since the last commit). Sticky keeps what balance allows; a leave moves exactly the leaver's partitions."
+      ],
+      "seconds": 0.208047375
+    },
+    {
+      "name": "backpressure",
+      "title": "Bounded queues and backpressure",
+      "pass": true,
+      "checks": [
+        {
+          "name": "with the bound, no leader ever ran more than the limit + one batch ahead of its HW",
+          "pass": true,
+          "detail": "max uncommitted 3000 (limit 3000, batches ≤ 500)"
+        },
+        {
+          "name": "producers were told to back off (Backpressure answers), waited, and carried on",
+          "pass": true,
+          "detail": "826 backpressure waits, 0 producer errors"
+        },
+        {
+          "name": "backpressure lost and duplicated nothing",
+          "pass": true,
+          "detail": "1554376 acks, lost=0 duplicates=0 order=0"
+        },
+        {
+          "name": "without the bound the uncommitted tail grows far beyond it (control run)",
+          "pass": true,
+          "detail": "2030272 uncommitted records vs 3000"
+        },
+        {
+          "name": "consumer with -max-unacked 500 never had more than 500 delivered-but-uncommitted records on a partition",
+          "pass": true,
+          "detail": "max 500 (cap 500)"
+        },
+        {
+          "name": "the same consumer without the cap lets the window grow past it",
+          "pass": true,
+          "detail": "max 2934"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "slow consumer (300 µs per record, commits every 2 s)",
+          "value": "largest delivered-but-uncommitted window: 2934 without a cap, 500 with -max-unacked 500"
+        }
+      ],
+      "tables": [
+        {
+          "title": "One follower frozen for 4 s under 2 acks=1 producers running flat out (2 partitions × 3 replicas)",
+          "header": [
+            "leader limit",
+            "max uncommitted (LEO − HW)",
+            "backpressure answers",
+            "producer waits",
+            "acknowledged",
+            "lost"
+          ],
+          "rows": [
+            [
+              "3000",
+              "3000",
+              "826",
+              "826",
+              "1554376",
+              "0"
+            ],
+            [
+              "unbounded",
+              "2030272",
+              "0",
+              "0",
+              "7217575",
+              "0"
+            ]
+          ]
+        }
+      ],
+      "notes": [
+        "acks=all producers wait for the HW, so their uncommitted tail is already bounded by their one in-flight batch per partition; acks=1 producers do not wait, so a stalled ISR lets the tail grow until the leader says no. The leader refuses new batches once LEO − HW reaches its limit, answering Backpressure with a retry hint; the producer waits that long and resends the same batch (same sequence numbers, so no duplicate), and its own bounded per-partition queue blocks the sender when a partition cannot keep up. In the control run the same freeze lets the uncommitted tail grow until the follower returns. The consumer cap bounds how much work a crash can force the next owner to redo."
+      ],
+      "seconds": 45.508328375
+    },
+    {
+      "name": "retention",
+      "title": "Segments, retention and recovery of a trimmed log",
+      "pass": true,
+      "checks": [
+        {
+          "name": "400 000 records acknowledged",
+          "pass": true,
+          "detail": "400000 acks, 0 errors"
+        },
+        {
+          "name": "replicas converged (compared from the highest log start)",
+          "pass": true,
+          "detail": "ok"
+        },
+        {
+          "name": "every replica rolled segments and deleted the oldest ones (log start \u003e 0)",
+          "pass": true,
+          "detail": "9 replicas inspected"
+        },
+        {
+          "name": "every replica's log is within the byte limit (+ one segment)",
+          "pass": true,
+          "detail": "limit 400000 + segment 65536; largest log has 6 segments"
+        },
+        {
+          "name": "a group that starts behind the log start is moved to the earliest retained record and reads everything after it",
+          "pass": true,
+          "detail": "processed 16160 distinct offsets, retained 16160"
+        },
+        {
+          "name": "a restarted broker recovers its trimmed log and converges with the others",
+          "pass": true,
+          "detail": "ok"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "data written vs kept on disk",
+          "value": "≈ 26.7 MB written per replica-set × 3 replicas; 3.24 MB kept in total (limit 400 KB per replica)"
+        },
+        {
+          "name": "segments deleted (all brokers)",
+          "value": "776"
+        }
+      ],
+      "tables": [
+        {
+          "title": "Replicas after retention",
+          "header": [
+            "replica",
+            "log start",
+            "LEO",
+            "segments",
+            "bytes"
+          ],
+          "rows": [
+            [
+              "ret-0@broker1",
+              "142493",
+              "148000",
+              "6",
+              "367789"
+            ],
+            [
+              "ret-0@broker2",
+              "142493",
+              "148000",
+              "6",
+              "367789"
+            ],
+            [
+              "ret-0@broker3",
+              "142493",
+              "148000",
+              "6",
+              "367789"
+            ],
+            [
+              "ret-1@broker1",
+              "110723",
+              "116000",
+              "6",
+              "352835"
+            ],
+            [
+              "ret-1@broker2",
+              "110723",
+              "116000",
+              "6",
+              "352835"
+            ],
+            [
+              "ret-1@broker3",
+              "110723",
+              "116000",
+              "6",
+              "352835"
+            ],
+            [
+              "ret-2@broker1",
+              "130624",
+              "136000",
+              "6",
+              "358934"
+            ],
+            [
+              "ret-2@broker2",
+              "130624",
+              "136000",
+              "6",
+              "358934"
+            ],
+            [
+              "ret-2@broker3",
+              "130624",
+              "136000",
+              "6",
+              "358934"
+            ]
+          ]
+        }
+      ],
+      "notes": [
+        "Records are framed with a CRC, so recovery after a crash keeps everything up to the first torn frame. The log is a directory of segments with a sparse index (one entry per 4 KB); retention deletes whole oldest segments only, never the active one and never anything at or above the high watermark, so only committed data is ever removed. A follower that fell behind the leader's log start resets to it (integration test `TestFollowerBehindRetentionResetsAndConverges`)."
+      ],
+      "seconds": 6.415035625
+    },
+    {
+      "name": "network-partition",
+      "title": "Network partitions: an isolated leader broker and an isolated Raft leader",
+      "pass": true,
+      "checks": [
+        {
+          "name": "isolated leader broker was replaced by in-sync followers",
+          "pass": true,
+          "detail": "2 partitions moved in 1325 ms"
+        },
+        {
+          "name": "the isolated broker, still running, let its lease expire and stopped serving as leader",
+          "pass": true,
+          "detail": "leaseValid=false"
+        },
+        {
+          "name": "the majority elected a new Raft leader in a higher term",
+          "pass": true,
+          "detail": "node 1 term 1 → node 3 term 2 in 253 ms"
+        },
+        {
+          "name": "the isolated Raft leader stepped down (CheckQuorum)",
+          "pass": true,
+          "detail": "role \"candidate\""
+        },
+        {
+          "name": "after healing it rejoined as a follower in the new term and caught up",
+          "pass": true
+        },
+        {
+          "name": "never two serving leaders for one partition",
+          "pass": true,
+          "detail": "max 1 over 462 samples"
+        },
+        {
+          "name": "no acknowledged record lost, none stored twice, per-key order kept",
+          "pass": true,
+          "detail": "87204 acks; lost=0 duplicates=0 order=0 errors=0"
+        },
+        {
+          "name": "after healing, replicas converged",
+          "pass": true,
+          "detail": "ok"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "isolated leader broker → replaced",
+          "value": "1325 ms"
+        },
+        {
+          "name": "longest produce pause on its partitions",
+          "value": "1520 ms"
+        },
+        {
+          "name": "healed broker back as follower",
+          "value": "7515 ms after healing"
+        },
+        {
+          "name": "isolated Raft leader → new leader",
+          "value": "253 ms"
+        }
+      ],
+      "notes": [
+        "Isolation is software fault injection (klctl isolate): the process keeps running, its outgoing calls fail and its incoming connections are closed, like a cut network cable. That is different from SIGKILL (the process is gone) and SIGSTOP (it cannot even run). A broker that cannot reach the ownership service lets its lease expire and stops leading before the service elects a replacement; an isolated Raft leader steps down when it loses contact with a majority."
+      ],
+      "seconds": 12.466763917
+    },
+    {
+      "name": "meta-failover",
+      "title": "Ownership-service (Raft) leader killed; full restart keeps committed offsets",
+      "pass": true,
+      "checks": [
+        {
+          "name": "a new Raft leader was elected with a higher term",
+          "pass": true,
+          "detail": "node 3 term 8 → node 1 term 9 in 186 ms"
+        },
+        {
+          "name": "brokers kept their leases: producing never failed",
+          "pass": true,
+          "detail": "596655 acks, 0 errors"
+        },
+        {
+          "name": "no partition changed leader because of the metadata failover",
+          "pass": true
+        },
+        {
+          "name": "metadata writes work under the new leader",
+          "pass": true,
+          "detail": "ok"
+        },
+        {
+          "name": "restarted node rejoined as follower and caught up",
+          "pass": true
+        },
+        {
+          "name": "committed consumer offsets identical after restarting all 3 nodes",
+          "pass": true,
+          "detail": "map[0:11578 1:6174 2:6174 3:5404 4:5403 5:11578]"
+        },
+        {
+          "name": "cluster healthy again after the full restart",
+          "pass": true,
+          "detail": "ok"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "Raft leader election after SIGKILL",
+          "value": "186 ms (election timeout 150–300 ms)"
+        },
+        {
+          "name": "longest produce pause during the metadata failover",
+          "value": "8 ms"
+        },
+        {
+          "name": "full restart → metadata served again",
+          "value": "259 ms"
+        }
+      ],
+      "notes": [
+        "The data path does not go through the ownership service: brokers only need a heartbeat to succeed within their 800 ms lease. A Raft election takes well under that, so a metadata failover is invisible to producers. A new metadata leader restarts every liveness timer, so it does not mistake the election gap for broker failures."
+      ],
+      "seconds": 3.525010334
+    },
+    {
+      "name": "bench",
+      "title": "Throughput: acks, batching and broker fsync",
+      "pass": true,
+      "checks": [
+        {
+          "name": "acks=all, batch ≤500 (idempotent, the default): no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=1, batch ≤500: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=all, batch ≤500, no producer ids: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=all, batch 1: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=all, batch ≤500, broker fsync inline: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=all, batch ≤500, broker fsync group: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        },
+        {
+          "name": "acks=all, batch ≤2000, broker fsync group: no failures",
+          "pass": true,
+          "detail": "0 failed"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "consumer throughput (1 member, 6 partitions)",
+          "value": "2639824/s"
+        }
+      ],
+      "tables": [
+        {
+          "title": "1 producer, 200 000 records of ~20 bytes, 6 partitions × 3 replicas",
+          "header": [
+            "config",
+            "records/s",
+            "send → ack p50",
+            "p99"
+          ],
+          "rows": [
+            [
+              "acks=all, batch ≤500 (idempotent, the default)",
+              "502444/s",
+              "6.0 ms",
+              "14.8 ms"
+            ],
+            [
+              "acks=1, batch ≤500",
+              "751297/s",
+              "2.8 ms",
+              "7.6 ms"
+            ],
+            [
+              "acks=all, batch ≤500, no producer ids",
+              "708999/s",
+              "4.0 ms",
+              "16.0 ms"
+            ],
+            [
+              "acks=all, batch 1",
+              "22062/s",
+              "0.8 ms",
+              "2.1 ms"
+            ],
+            [
+              "acks=all, batch ≤500, broker fsync inline",
+              "57201/s",
+              "82.5 ms",
+              "164.8 ms"
+            ],
+            [
+              "acks=all, batch ≤500, broker fsync group",
+              "65940/s",
+              "70.9 ms",
+              "137.8 ms"
+            ],
+            [
+              "acks=all, batch ≤2000, broker fsync group",
+              "85776/s",
+              "54.9 ms",
+              "101.9 ms"
+            ]
+          ]
+        }
+      ],
+      "seconds": 20.4322665
+    }
+  ]
+}

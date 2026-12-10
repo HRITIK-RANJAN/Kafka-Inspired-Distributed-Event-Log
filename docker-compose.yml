@@ -1,0 +1,67 @@
+# A 3-node Raft ownership service and 3 brokers, one container each, plus a
+# "tools" container with every binary (klctl, producer, consumer, verifier).
+#
+#   docker compose up --build -d
+#   M=metad-1:7901,metad-2:7902,metad-3:7903
+#   docker compose run --rm tools klctl -meta $M create orders 6 3
+#   docker compose run --rm tools producer -meta $M -topic orders -count 100000
+#   docker compose run --rm tools klctl -meta $M metadata
+#   docker compose kill broker-2                 # crash a broker; partitions fail over
+#   docker compose pause broker-3                # freeze one; docker compose unpause broker-3
+#   docker compose down -v
+#
+# Brokers advertise their service names (broker-1:7911, ...), so clients must run
+# inside this compose network: use the "tools" container.
+x-common: &common
+  build: .
+  image: kafkalog:latest
+  restart: "no"
+
+services:
+  metad-1:
+    <<: *common
+    command: ["metad", "-config", "configs/docker/metad-1.json"]
+    volumes: ["metad-1-data:/data"]
+    ports: ["7901:7901"]
+  metad-2:
+    <<: *common
+    command: ["metad", "-config", "configs/docker/metad-2.json"]
+    volumes: ["metad-2-data:/data"]
+    ports: ["7902:7902"]
+  metad-3:
+    <<: *common
+    command: ["metad", "-config", "configs/docker/metad-3.json"]
+    volumes: ["metad-3-data:/data"]
+    ports: ["7903:7903"]
+  broker-1:
+    <<: *common
+    command: ["broker", "-config", "configs/docker/broker-1.json"]
+    volumes: ["broker-1-data:/data"]
+    depends_on: [metad-1, metad-2, metad-3]
+    ports: ["7911:7911"]
+  broker-2:
+    <<: *common
+    command: ["broker", "-config", "configs/docker/broker-2.json"]
+    volumes: ["broker-2-data:/data"]
+    depends_on: [metad-1, metad-2, metad-3]
+    ports: ["7912:7911"]
+  broker-3:
+    <<: *common
+    command: ["broker", "-config", "configs/docker/broker-3.json"]
+    volumes: ["broker-3-data:/data"]
+    depends_on: [metad-1, metad-2, metad-3]
+    ports: ["7913:7911"]
+  tools:
+    <<: *common
+    profiles: ["tools"]
+    depends_on: [broker-1, broker-2, broker-3]
+    command: ["klctl", "-meta", "metad-1:7901,metad-2:7902,metad-3:7903", "metadata"]
+    volumes: ["./experiments:/app/experiments"]
+
+volumes:
+  metad-1-data:
+  metad-2-data:
+  metad-3-data:
+  broker-1-data:
+  broker-2-data:
+  broker-3-data:

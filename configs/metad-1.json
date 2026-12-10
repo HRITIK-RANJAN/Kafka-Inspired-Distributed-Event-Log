@@ -1,0 +1,13 @@
+{
+  "id": 1,
+  "peers": {
+    "1": "127.0.0.1:7901",
+    "2": "127.0.0.1:7902",
+    "3": "127.0.0.1:7903"
+  },
+  "data": "run/data/meta1",
+  "logFormat": "json",
+  "fsync": true,
+  "brokerTimeout": "1200ms",
+  "sessionTimeout": "1500ms"
+}

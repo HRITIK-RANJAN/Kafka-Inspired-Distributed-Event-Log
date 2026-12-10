@@ -1,0 +1,13 @@
+{
+  "id": 3,
+  "peers": {
+    "1": "metad-1:7901",
+    "2": "metad-2:7902",
+    "3": "metad-3:7903"
+  },
+  "data": "/data",
+  "logFormat": "json",
+  "fsync": true,
+  "brokerTimeout": "1200ms",
+  "sessionTimeout": "1500ms"
+}

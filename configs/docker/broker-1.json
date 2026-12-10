@@ -1,0 +1,22 @@
+{
+  "id": 1,
+  "addr": "0.0.0.0:7911",
+  "advertise": "broker-1:7911",
+  "meta": [
+    "metad-1:7901",
+    "metad-2:7902",
+    "metad-3:7903"
+  ],
+  "data": "/data",
+  "logFormat": "json",
+  "fsync": false,
+  "fsyncMode": "group",
+  "lease": "800ms",
+  "lagMax": "500ms",
+  "minInsync": 2,
+  "segmentBytes": 67108864,
+  "retentionBytes": 1073741824,
+  "retentionTime": "168h0m0s",
+  "maintenance": "1s",
+  "maxUncommitted": 500000
+}

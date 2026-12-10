@@ -1,0 +1,21 @@
+{
+  "id": 1,
+  "addr": "127.0.0.1:7911",
+  "meta": [
+    "127.0.0.1:7901",
+    "127.0.0.1:7902",
+    "127.0.0.1:7903"
+  ],
+  "data": "run/data/broker1",
+  "logFormat": "json",
+  "fsync": false,
+  "fsyncMode": "group",
+  "lease": "800ms",
+  "lagMax": "500ms",
+  "minInsync": 2,
+  "segmentBytes": 67108864,
+  "retentionBytes": 0,
+  "retentionTime": "0s",
+  "maintenance": "1s",
+  "maxUncommitted": 500000
+}
